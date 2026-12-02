@@ -156,7 +156,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_DEBUG_ONLY_INDEXED` | bool | off | set | diagnostic | Drops every non-indexed draw, so targets hold only the indexed (content) draws |
 | `BAREMETAL_DENSE_ENTRIES` | bool | on | unless 0 | kill switch | 0 restores the old sparse per-entry heap state, quick buffer mirrors and Metal ownership slab |
 | `BAREMETAL_DESCRIPTOR_BATCH_SYNC` | enum | off | value | experimental | 1 batches raw descriptor writes per submission. check compares ordered sync (#537, expires 2026-12-15) |
-| [`BAREMETAL_DESC_SITES`](#baremetal_desc_sites) | enum | off | value | experimental | 1: descriptor writes announce themselves from instrumented title store sites; check also rescans and counts (#536) |
+| [`BAREMETAL_DESC_SITES`](#baremetal_desc_sites) | enum | off | value | experimental | 1: descriptor writes announce themselves from instrumented title store sites (a lift-time switch on the arm64 host); check also rescans and counts (#536) |
 | `BAREMETAL_DEPTH_TWIN_VIEWS` | bool | on | unless 0 | kill switch | 0: limits writable depth twins to mip 0 and identity shader mappings (#528, expires 7 days after merge) |
 | `BAREMETAL_DEPTH_TWINS` | bool | on | unless 0 | kill switch | 0 disables colour twins of depth planes for unordered views and later colour reads |
 | `BAREMETAL_DSV_SUBRESOURCES` | bool | on | unless 0 | kill switch | 0: draws use base depth and clears reject non-base views (#528, expires 7 days after merge) |
@@ -748,22 +748,40 @@ by rescanning every bound descriptor table at submission time (#536).
 `check` keeps every rescan and counts what the announces would have
 missed. Any other value (and unset) leaves the path as it is.
 
+On the arm64 host the instrument is compiled in by the lift, so the
+switch must be set when `tools/macos/lift-all.sh` runs, with the same
+value as the runs (as for `BAREMETAL_UPSCALER`): a lift made without it
+stays uninstrumented, and a run's switch cannot turn it on after the
+fact. Under Rosetta the switch is read at run time, as always.
+
 ## What it instruments
 
 The title copies descriptor records into its shader-visible heaps with
 plain stores — `memcpy`/`memmove`/`memset` bulk plus inline
 vector-swap tails — so no device call tells the host what changed; the
 safety net `remirror_tables` re-reads and compares the records of every
-bound table at every submission. With the switch on, the loader rewrites
-the record-copying stores of the known build's descriptor manager and
+bound table at every submission. With the switch on, the instrumented
+record-copying stores of the known build's descriptor manager and
 table-swap helper (the descriptor-site map of #280, verified against the
 build's bytes first; a build whose bytes differ keeps the whole feature
-off) with jumps to stubs that perform the store and bump the write
-generation of the 4 KiB heap chunk it landed in
-(`baremetal_core::desc_writes`). The three bulk-copy imports of
-`VCRUNTIME140.dll` resolve to host wrappers that copy and announce the
-range. Device-side writes (`Create*View`, `CopyDescriptors`) keep their
-own invalidations.
+off) perform the store and bump the write generation of the 4 KiB heap
+chunk it landed in (`baremetal_core::desc_writes`). How the note reaches
+the store depends on the host:
+
+- Under Rosetta, the loader rewrites each mapped store with a jump to a
+  stub that performs the store and bumps the generation.
+- On arm64, `examples/lift_input` byte-verifies the site map and writes
+  it (`<out.exe>.desc-sites`) for `lift-split --desc-sites`: the lifter
+  emits a call to the runtime's note hook (`rt_desc_note`) right after
+  each lifted store, so the recompiled code carries the instrument — the
+  mapped image's bytes are never executed. No bytes are patched, so the
+  map keeps the image's own x86 RVAs. The arm64 host installs the hook
+  (and refuses a lift that was made without the map, leaving the whole
+  feature off).
+
+The three bulk-copy imports of `VCRUNTIME140.dll` resolve to host
+wrappers that copy and announce the range, on both hosts. Device-side
+writes (`Create*View`, `CopyDescriptors`) keep their own invalidations.
 
 ## What the mirroring does with it
 
